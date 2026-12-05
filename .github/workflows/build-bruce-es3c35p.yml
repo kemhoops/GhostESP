@@ -1,4 +1,4 @@
-name: Build GhostESP Firmware (ES3C35P)
+name: Build GhostESP Firmware (ES3C35P ST77922 Display + Touch)
 
 on:
   workflow_dispatch:
@@ -18,14 +18,554 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Prepare ES3C35P sdkconfig from GhostESP ESP32-S3 Base
+      - name: Add Official espressif/esp_lcd_st77922 Component
+        run: |
+          set -e
+          python3 - <<'ES3C35P_COMP_PY'
+          from pathlib import Path
+
+          yml_path = Path("main/idf_component.yml")
+          if not yml_path.is_file():
+              raise SystemExit("Missing main/idf_component.yml")
+          text = yml_path.read_text(encoding="utf-8")
+          if "espressif/esp_lcd_st77922" not in text:
+              text = text.replace(
+                  "dependencies:\n",
+                  'dependencies:\n  espressif/esp_lcd_st77922: "^2.1.1"\n',
+                  1,
+              )
+              yml_path.write_text(text, encoding="utf-8")
+              print("Added espressif/esp_lcd_st77922 ^2.1.1 to main/idf_component.yml")
+          else:
+              print("espressif/esp_lcd_st77922 already listed in main/idf_component.yml")
+          ES3C35P_COMP_PY
+
+      - name: Patch GhostESP 3.5" QSPI Display & ST7123 Touch BSP for ES3C35P
+        run: |
+          set -e
+          cat <<'ES3C35P_BSP_H_EOF' > components/axs15231b/esp_bsp.h
+          /*
+           * LCDWiki ES3C35P (ST77922 QSPI 320x480 + ST7123 Touch 0x55) BSP Header
+           * Drops cleanly into GhostESP's components/axs15231b/ QSPI display pipeline.
+           */
+          #pragma once
+
+          #include "sdkconfig.h"
+          #include "driver/gpio.h"
+          #include "driver/i2c_master.h"
+          #include "lvgl.h"
+          #include "lv_port.h"
+
+          #ifdef CONFIG_JC3248W535EN_LCD
+          #define BSP_I2C_NUM                     (I2C_NUM_0)
+          #define BSP_I2C_CLK_SPEED_HZ            400000
+          #define EXAMPLE_LCD_QSPI_HOST           (SPI2_HOST)
+
+          #define EXAMPLE_PIN_NUM_QSPI_CS         (GPIO_NUM_10)
+          #define EXAMPLE_PIN_NUM_QSPI_PCLK       (GPIO_NUM_12)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA0      (GPIO_NUM_11)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA1      (GPIO_NUM_13)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA2      (GPIO_NUM_14)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA3      (GPIO_NUM_9)
+          #define EXAMPLE_PIN_NUM_QSPI_RST        (GPIO_NUM_NC)
+          #define EXAMPLE_PIN_NUM_QSPI_DC         (GPIO_NUM_NC)
+          #define EXAMPLE_PIN_NUM_QSPI_TE         (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_BL         (GPIO_NUM_41)
+
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_SCL  (GPIO_NUM_39)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_SDA  (GPIO_NUM_38)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_RST  (GPIO_NUM_48)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_INT  (GPIO_NUM_47)
+          #define ES3C35P_TOUCH_I2C_ADDR          (0x55)
+          #else
+          #define EXAMPLE_PIN_NUM_QSPI_CS         (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_PCLK       (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA0      (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA1      (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA2      (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_DATA3      (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_RST        (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_DC         (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_TE         (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_BL         (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_SCL  (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_SDA  (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_RST  (-1)
+          #define EXAMPLE_PIN_NUM_QSPI_TOUCH_INT  (-1)
+          #define ES3C35P_TOUCH_I2C_ADDR          (0x55)
+          #define BSP_I2C_NUM                     (I2C_NUM_0)
+          #define BSP_I2C_CLK_SPEED_HZ            400000
+          #define EXAMPLE_LCD_QSPI_HOST           (SPI2_HOST)
+          #endif
+
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          typedef struct {
+              lvgl_port_cfg_t lvgl_port_cfg;
+              uint32_t buffer_size;
+              lv_disp_rot_t rotate;
+          } bsp_display_cfg_t;
+
+          esp_err_t bsp_i2c_init(void);
+          esp_err_t bsp_i2c_deinit(void);
+          lv_disp_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg);
+          lv_indev_t *bsp_display_get_input_dev(void);
+          bool bsp_display_lock(uint32_t timeout_ms);
+          void bsp_display_unlock(void);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          ES3C35P_BSP_H_EOF
+          cat <<'ES3C35P_BSP_C_EOF' > components/axs15231b/esp_bsp.c
+          /*
+           * LCDWiki ES3C35P Display & Touch BSP for GhostESP: Revival (ESP-IDF v6.1)
+           * - Panel: Sitronix ST77922 3.5" 320x480 QSPI (espressif/esp_lcd_st77922)
+           * - Touch: Integrated Sitronix ST7123 capacitive touch (I2C 0x55, 16-bit BE regs)
+           * - Backlight: 10-bit LEDC PWM on GPIO 41 (Timer 0, Channel 0 — synced with display_manager.c)
+           */
+
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include "freertos/FreeRTOS.h"
+          #include "freertos/task.h"
+          #include "driver/gpio.h"
+          #include "driver/i2c_master.h"
+          #include "driver/spi_master.h"
+          #include "driver/ledc.h"
+          #include "esp_timer.h"
+          #include "esp_lcd_panel_io.h"
+          #include "esp_lcd_panel_vendor.h"
+          #include "esp_lcd_panel_ops.h"
+          #include "esp_lcd_panel_interface.h"
+          #include "esp_lcd_st77922.h"
+          #include "esp_err.h"
+          #include "esp_check.h"
+          #include "esp_log.h"
+          #include "lvgl.h"
+          #include "bsp_err_check.h"
+          #include "lv_port.h"
+          #include "display.h"
+          #include "esp_bsp.h"
+
+          static const char *TAG = "es3c35p_bsp";
+
+          /* Hardware-probed LCDWiki ES3C35P ST77922 320x480 initialization table */
+          static const st77922_lcd_init_cmd_t es3c35p_st77922_init_cmds[] = {
+              {0xF1, (uint8_t []){0x00}, 1, 0},
+              {0x60, (uint8_t []){0x00, 0x00, 0x00}, 3, 0},
+              {0x65, (uint8_t []){0x80}, 1, 0},
+              {0x79, (uint8_t []){0x06}, 1, 0},
+              {0x7B, (uint8_t []){0x00, 0x08, 0x08}, 3, 0},
+              {0x80, (uint8_t []){0x55, 0x62, 0x2F, 0x17, 0xF0, 0x52, 0x70, 0xD2, 0x52, 0x62, 0xEA}, 11, 0},
+              {0x81, (uint8_t []){0x26, 0x52, 0x72, 0x27}, 4, 0},
+              {0x84, (uint8_t []){0x92, 0x25}, 2, 0},
+              {0x87, (uint8_t []){0x10, 0x10, 0x58, 0x00, 0x02, 0x3A}, 6, 0},
+              {0x88, (uint8_t []){0x00, 0x00, 0x2C, 0x10, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x06}, 15, 0},
+              {0x89, (uint8_t []){0x00, 0x00, 0x00}, 3, 0},
+              {0x8A, (uint8_t []){0x13, 0x00, 0x2C, 0x00, 0x00, 0x2C, 0x10, 0x10, 0x00, 0x3E, 0x19}, 11, 0},
+              {0x8B, (uint8_t []){0x15, 0xB1, 0xB1, 0x44, 0x96, 0x2C, 0x10, 0x97, 0x8E}, 9, 0},
+              {0x8C, (uint8_t []){0x1D, 0xB1, 0xB1, 0x44, 0x96, 0x2C, 0x10, 0x50, 0x0F, 0x01, 0xC5, 0x12, 0x09}, 13, 0},
+              {0x8D, (uint8_t []){0x0C}, 1, 0},
+              {0x8E, (uint8_t []){0x33, 0x01, 0x0C, 0x13, 0x01, 0x01}, 6, 0},
+              {0xB3, (uint8_t []){0x00, 0x30}, 2, 0},
+              {0xF1, (uint8_t []){0x00}, 1, 0},
+              {0x71, (uint8_t []){0xD0}, 1, 0},
+              {0x66, (uint8_t []){0x02, 0x3F}, 2, 0},
+              {0xBE, (uint8_t []){0x26, 0x00, 0x9D}, 3, 0},
+              {0x70, (uint8_t []){0x01, 0xA6, 0x11, 0x40, 0xE0, 0x00, 0x11, 0x60, 0x11, 0x00, 0x00, 0x1A}, 12, 0},
+              {0x90, (uint8_t []){0x04, 0x04, 0x55, 0x74, 0x00, 0x40, 0x43, 0x2D, 0x2D}, 9, 0},
+              {0x91, (uint8_t []){0x04, 0x04, 0x55, 0x75, 0x00, 0x40, 0x42, 0x2D, 0x2D}, 9, 0},
+              {0x92, (uint8_t []){0x04, 0x44, 0x55, 0xC0, 0x06, 0x00, 0x07, 0x05, 0x90, 0x2D}, 10, 0},
+              {0x93, (uint8_t []){0x04, 0x43, 0x11, 0x00, 0x00, 0x00, 0x00, 0x05, 0x90, 0x2D}, 10, 0},
+              {0x94, (uint8_t []){0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 6, 0},
+              {0x95, (uint8_t []){0x96, 0x16, 0x00, 0x00, 0xFF}, 5, 0},
+              {0x96, (uint8_t []){0x44, 0x53, 0x03, 0x12, 0x23, 0x24, 0x06, 0x05, 0x9A, 0x2D, 0x00, 0x44}, 12, 0},
+              {0x97, (uint8_t []){0x44, 0x53, 0x47, 0x56, 0x20, 0x20, 0x02, 0x01, 0x9A, 0x2D, 0x00, 0x44}, 12, 0},
+              {0xBA, (uint8_t []){0x55, 0x9A, 0x2D, 0x9A, 0x2D}, 5, 0},
+              {0x9A, (uint8_t []){0x40, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00}, 7, 0},
+              {0x9B, (uint8_t []){0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00}, 7, 0},
+              {0x9C, (uint8_t []){0x5C, 0x12, 0x00, 0x00, 0x10, 0x12, 0x00, 0x00, 0x10, 0x02, 0x00, 0x00, 0x00}, 13, 0},
+              {0x9D, (uint8_t []){0x8A, 0x51, 0x00, 0x00, 0x00, 0x80, 0x1E, 0x01}, 8, 0},
+              {0x9E, (uint8_t []){0x51, 0x00, 0x00, 0x00, 0x80, 0x1E, 0x01}, 7, 0},
+              {0xB4, (uint8_t []){0x1D, 0x1C, 0x1E, 0x0B, 0x14, 0x02, 0x13, 0x09, 0x1E, 0x00, 0x1E, 0x10}, 12, 0},
+              {0xB5, (uint8_t []){0x1D, 0x1C, 0x1E, 0x0A, 0x15, 0x03, 0x11, 0x08, 0x1E, 0x01, 0x1E, 0x12}, 12, 0},
+              {0xB6, (uint8_t []){0x77, 0x77, 0x00, 0x0A, 0xFF, 0x0A, 0xFF}, 7, 0},
+              {0x86, (uint8_t []){0xC6, 0x04, 0xB1, 0x02, 0x58, 0x12, 0x58, 0x0C, 0x13, 0x01, 0xA5, 0x00, 0xA5, 0xA5}, 14, 0},
+              {0xB7, (uint8_t []){0x07, 0x0A, 0x0E, 0x06, 0x05, 0x03, 0x2B, 0x03, 0x03, 0x42, 0x07, 0x10, 0x10, 0x2E, 0x3F, 0x0D}, 16, 0},
+              {0xB8, (uint8_t []){0x07, 0x0A, 0x0D, 0x05, 0x05, 0x02, 0x2B, 0x02, 0x03, 0x42, 0x06, 0x10, 0x0F, 0x2E, 0x3F, 0x0D}, 16, 0},
+              {0xB9, (uint8_t []){0x23, 0x23}, 2, 0},
+              {0xBF, (uint8_t []){0x10, 0x14, 0x14, 0x0B, 0x0B, 0x0B}, 6, 0},
+              {0xF2, (uint8_t []){0x00}, 1, 0},
+              {0x73, (uint8_t []){0x04, 0xDA, 0x12, 0x54, 0x47}, 5, 0},
+              {0x77, (uint8_t []){0x6B, 0x5B, 0xFD, 0xC3, 0xC5}, 5, 0},
+              {0x7A, (uint8_t []){0x15, 0x27}, 2, 0},
+              {0x7B, (uint8_t []){0x04, 0x57}, 2, 0},
+              {0x7E, (uint8_t []){0x01, 0x0E}, 2, 0},
+              {0xBF, (uint8_t []){0x36}, 1, 0},
+              {0xE3, (uint8_t []){0x40, 0x40}, 2, 0},
+              {0xF0, (uint8_t []){0x00}, 1, 0},
+              {0xD0, (uint8_t []){0x00}, 1, 0},
+              {0x2A, (uint8_t []){0x00, 0x00, 0x01, 0x3F}, 4, 0},
+              {0x2B, (uint8_t []){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+              {0x11, (uint8_t []){0x00}, 0, 200},
+          };
+
+          static lv_disp_t *disp = NULL;
+          static lv_indev_t *disp_indev = NULL;
+          static esp_lcd_panel_handle_t panel_handle = NULL;
+
+          static bool i2c_initialized = false;
+          static i2c_master_bus_handle_t s_bsp_i2c_bus = NULL;
+          static bool s_bsp_i2c_bus_owned = false;
+
+          static i2c_master_dev_handle_t s_st7123_dev = NULL;
+          static lv_indev_drv_t s_touch_indev_drv;
+          static lv_disp_rot_t s_touch_rotate = LV_DISP_ROT_90;
+          static lv_coord_t s_last_x = 0;
+          static lv_coord_t s_last_y = 0;
+
+          esp_err_t bsp_i2c_init(void)
+          {
+              if (i2c_initialized) {
+                  return ESP_OK;
+              }
+
+              esp_err_t ret = i2c_master_get_bus_handle(BSP_I2C_NUM, &s_bsp_i2c_bus);
+              if (ret == ESP_ERR_NOT_FOUND) {
+                  i2c_master_bus_config_t i2c_conf = {
+                      .i2c_port = BSP_I2C_NUM,
+                      .sda_io_num = EXAMPLE_PIN_NUM_QSPI_TOUCH_SDA,
+                      .scl_io_num = EXAMPLE_PIN_NUM_QSPI_TOUCH_SCL,
+                      .clk_source = I2C_CLK_SRC_DEFAULT,
+                      .glitch_ignore_cnt = 7,
+                      .intr_priority = 0,
+                      .trans_queue_depth = 0,
+                      .flags.enable_internal_pullup = true,
+                  };
+                  BSP_ERROR_CHECK_RETURN_ERR(i2c_new_master_bus(&i2c_conf, &s_bsp_i2c_bus));
+                  s_bsp_i2c_bus_owned = true;
+              } else {
+                  BSP_ERROR_CHECK_RETURN_ERR(ret);
+                  s_bsp_i2c_bus_owned = false;
+              }
+
+              i2c_initialized = true;
+              return ESP_OK;
+          }
+
+          esp_err_t bsp_i2c_deinit(void)
+          {
+              if (s_st7123_dev) {
+                  i2c_master_bus_rm_device(s_st7123_dev);
+                  s_st7123_dev = NULL;
+              }
+              if (s_bsp_i2c_bus_owned && s_bsp_i2c_bus) {
+                  BSP_ERROR_CHECK_RETURN_ERR(i2c_del_master_bus(s_bsp_i2c_bus));
+              }
+              s_bsp_i2c_bus = NULL;
+              s_bsp_i2c_bus_owned = false;
+              i2c_initialized = false;
+              return ESP_OK;
+          }
+
+          /* Matches GhostESP display_manager.c: LEDC_LOW_SPEED_MODE, TIMER_0, CHANNEL_0, 10-bit */
+          #define ES3C35P_BL_LEDC_TIMER   LEDC_TIMER_0
+          #define ES3C35P_BL_LEDC_CH      LEDC_CHANNEL_0
+
+          static esp_err_t bsp_display_brightness_init(void)
+          {
+              const ledc_timer_config_t bl_timer = {
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .duty_resolution = LEDC_TIMER_10_BIT,
+                  .timer_num = ES3C35P_BL_LEDC_TIMER,
+                  .freq_hz = 5000,
+                  .clk_cfg = LEDC_AUTO_CLK,
+              };
+              const ledc_channel_config_t bl_channel = {
+                  .gpio_num = EXAMPLE_PIN_NUM_QSPI_BL,
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .channel = ES3C35P_BL_LEDC_CH,
+                  .intr_type = LEDC_INTR_DISABLE,
+                  .timer_sel = ES3C35P_BL_LEDC_TIMER,
+                  .duty = 1023,
+                  .hpoint = 0,
+              };
+              BSP_ERROR_CHECK_RETURN_ERR(ledc_timer_config(&bl_timer));
+              BSP_ERROR_CHECK_RETURN_ERR(ledc_channel_config(&bl_channel));
+              return ESP_OK;
+          }
+
+          esp_err_t bsp_display_brightness_set(int brightness_percent)
+          {
+              if (brightness_percent > 100) {
+                  brightness_percent = 100;
+              }
+              if (brightness_percent < 0) {
+                  brightness_percent = 0;
+              }
+
+              ESP_LOGI(TAG, "Setting ES3C35P backlight: %d%%", brightness_percent);
+              uint32_t duty_cycle = (uint32_t)((1023 * brightness_percent) / 100);
+              BSP_ERROR_CHECK_RETURN_ERR(ledc_set_duty(LEDC_LOW_SPEED_MODE, ES3C35P_BL_LEDC_CH, duty_cycle));
+              BSP_ERROR_CHECK_RETURN_ERR(ledc_update_duty(LEDC_LOW_SPEED_MODE, ES3C35P_BL_LEDC_CH));
+              return ESP_OK;
+          }
+
+          esp_err_t bsp_display_backlight_off(void)
+          {
+              return bsp_display_brightness_set(0);
+          }
+
+          esp_err_t bsp_display_backlight_on(void)
+          {
+              return bsp_display_brightness_set(85);
+          }
+
+          esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_handle_t *ret_panel, esp_lcd_panel_io_handle_t *ret_io)
+          {
+              assert(config != NULL && config->max_transfer_sz > 0);
+
+              ESP_LOGI(TAG, "Initialize ES3C35P ST77922 QSPI bus @ %d MHz", 40);
+              const spi_bus_config_t buscfg = ST77922_PANEL_BUS_QSPI_CONFIG(
+                  EXAMPLE_PIN_NUM_QSPI_PCLK,
+                  EXAMPLE_PIN_NUM_QSPI_DATA0,
+                  EXAMPLE_PIN_NUM_QSPI_DATA1,
+                  EXAMPLE_PIN_NUM_QSPI_DATA2,
+                  EXAMPLE_PIN_NUM_QSPI_DATA3,
+                  config->max_transfer_sz
+              );
+              ESP_RETURN_ON_ERROR(spi_bus_initialize(EXAMPLE_LCD_QSPI_HOST, &buscfg, SPI_DMA_CH_AUTO), TAG, "QSPI bus init failed");
+
+              esp_lcd_panel_io_spi_config_t io_config = ST77922_PANEL_IO_QSPI_CONFIG(
+                  EXAMPLE_PIN_NUM_QSPI_CS,
+                  NULL,
+                  NULL
+              );
+              io_config.pclk_hz = 40 * 1000 * 1000;
+              ESP_RETURN_ON_ERROR(
+                  esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)EXAMPLE_LCD_QSPI_HOST, &io_config, ret_io),
+                  TAG,
+                  "QSPI panel IO init failed"
+              );
+
+              const st77922_vendor_config_t vendor_config = {
+                  .init_cmds = es3c35p_st77922_init_cmds,
+                  .init_cmds_size = sizeof(es3c35p_st77922_init_cmds) / sizeof(es3c35p_st77922_init_cmds[0]),
+                  .flags = {
+                      .use_qspi_interface = 1,
+                  },
+              };
+              const esp_lcd_panel_dev_config_t panel_config = {
+                  .reset_gpio_num = EXAMPLE_PIN_NUM_QSPI_RST,
+                  .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+                  .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+                  .vendor_config = (void *)&vendor_config,
+              };
+
+              ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st77922(*ret_io, &panel_config, ret_panel), TAG, "ST77922 panel init failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(*ret_panel), TAG, "ST77922 reset failed");
+              vTaskDelay(pdMS_TO_TICKS(120));
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_init(*ret_panel), TAG, "ST77922 init failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_invert_color(*ret_panel, true), TAG, "ST77922 invert failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(*ret_panel, true), TAG, "ST77922 display ON failed");
+              (*ret_panel)->user_data = NULL;
+
+              return ESP_OK;
+          }
+
+          static lv_disp_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
+          {
+              assert(cfg != NULL);
+              esp_lcd_panel_io_handle_t io_handle = NULL;
+              const uint32_t hres = EXAMPLE_LCD_QSPI_H_RES;
+              const uint32_t vres = EXAMPLE_LCD_QSPI_V_RES;
+
+              const bsp_display_config_t bsp_disp_cfg = {
+                  .max_transfer_sz = (int)(hres * vres * sizeof(uint16_t)),
+                  .tear_cfg = BSP_SYNC_TASK_CONFIG(EXAMPLE_PIN_NUM_QSPI_TE, GPIO_INTR_DISABLE),
+              };
+              if (bsp_display_new(&bsp_disp_cfg, &panel_handle, &io_handle) != ESP_OK) {
+                  ESP_LOGE(TAG, "bsp_display_new failed");
+                  return NULL;
+              }
+
+              lvgl_port_display_cfg_t disp_cfg = {
+                  .io_handle = io_handle,
+                  .panel_handle = panel_handle,
+                  .buffer_size = cfg->buffer_size,
+                  .sw_rotate = cfg->rotate,
+                  .hres = hres,
+                  .vres = vres,
+                  .trans_size = hres * vres / 10,
+                  .draw_wait_cb = NULL,
+                  .flags = {
+                      .buff_dma = false,
+                      .buff_spiram = true,
+                  },
+              };
+
+              if (disp_cfg.sw_rotate == LV_DISP_ROT_180 || disp_cfg.sw_rotate == LV_DISP_ROT_NONE) {
+                  disp_cfg.hres = hres;
+                  disp_cfg.vres = vres;
+              } else {
+                  disp_cfg.hres = vres;
+                  disp_cfg.vres = hres;
+              }
+
+              return lvgl_port_add_disp(&disp_cfg);
+          }
+
+          /* Sitronix ST7123 capacitive touch (I2C 0x55, 16-bit big-endian registers) */
+          static void es3c35p_st7123_touch_read_cb(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
+          {
+              (void)indev_drv;
+              data->point.x = s_last_x;
+              data->point.y = s_last_y;
+              data->state = LV_INDEV_STATE_RELEASED;
+
+              if (!s_st7123_dev) {
+                  return;
+              }
+
+              /* Read 0x0010..0x001A (4-byte header + 7-byte first touch point); also clears INT */
+              const uint8_t reg_addr[2] = { 0x00, 0x10 };
+              uint8_t buf[11] = { 0 };
+              if (i2c_master_transmit_receive(s_st7123_dev, reg_addr, sizeof(reg_addr), buf, sizeof(buf), 20) != ESP_OK) {
+                  return;
+              }
+
+              const uint8_t *pt = &buf[4];
+              if ((pt[0] & 0x80) == 0) {
+                  return;
+              }
+
+              uint16_t raw_x = (uint16_t)(((uint16_t)(pt[0] & 0x3F) << 8) | pt[1]);
+              uint16_t raw_y = (uint16_t)(((uint16_t)(pt[2] & 0x3F) << 8) | pt[3]);
+              if (raw_x >= EXAMPLE_LCD_QSPI_H_RES) {
+                  raw_x = EXAMPLE_LCD_QSPI_H_RES - 1;
+              }
+              if (raw_y >= EXAMPLE_LCD_QSPI_V_RES) {
+                  raw_y = EXAMPLE_LCD_QSPI_V_RES - 1;
+              }
+
+              lv_coord_t out_x = (lv_coord_t)raw_x;
+              lv_coord_t out_y = (lv_coord_t)raw_y;
+              if (s_touch_rotate == LV_DISP_ROT_90) {
+                  out_x = (lv_coord_t)raw_y;
+                  out_y = (lv_coord_t)((EXAMPLE_LCD_QSPI_H_RES - 1) - raw_x);
+              } else if (s_touch_rotate == LV_DISP_ROT_180) {
+                  out_x = (lv_coord_t)((EXAMPLE_LCD_QSPI_H_RES - 1) - raw_x);
+                  out_y = (lv_coord_t)((EXAMPLE_LCD_QSPI_V_RES - 1) - raw_y);
+              } else if (s_touch_rotate == LV_DISP_ROT_270) {
+                  out_x = (lv_coord_t)((EXAMPLE_LCD_QSPI_V_RES - 1) - raw_y);
+                  out_y = (lv_coord_t)raw_x;
+              }
+
+              s_last_x = out_x;
+              s_last_y = out_y;
+              data->point.x = out_x;
+              data->point.y = out_y;
+              data->state = LV_INDEV_STATE_PRESSED;
+          }
+
+          static lv_indev_t *bsp_display_indev_init(const bsp_display_cfg_t *config, lv_disp_t *target_disp)
+          {
+              s_touch_rotate = config ? config->rotate : LV_DISP_ROT_90;
+
+              /* Hardware reset pulse on TP_RST (GPIO 48) is mandatory after cold boot */
+              if (EXAMPLE_PIN_NUM_QSPI_TOUCH_RST >= 0) {
+                  const gpio_config_t rst_cfg = {
+                      .pin_bit_mask = BIT64(EXAMPLE_PIN_NUM_QSPI_TOUCH_RST),
+                      .mode = GPIO_MODE_OUTPUT,
+                      .pull_up_en = GPIO_PULLUP_DISABLE,
+                      .pull_down_en = GPIO_PULLDOWN_DISABLE,
+                      .intr_type = GPIO_INTR_DISABLE,
+                  };
+                  gpio_config(&rst_cfg);
+                  gpio_set_level(EXAMPLE_PIN_NUM_QSPI_TOUCH_RST, 1);
+                  vTaskDelay(pdMS_TO_TICKS(5));
+                  gpio_set_level(EXAMPLE_PIN_NUM_QSPI_TOUCH_RST, 0);
+                  vTaskDelay(pdMS_TO_TICKS(10));
+                  gpio_set_level(EXAMPLE_PIN_NUM_QSPI_TOUCH_RST, 1);
+                  vTaskDelay(pdMS_TO_TICKS(50));
+              }
+
+              if (bsp_i2c_init() != ESP_OK) {
+                  ESP_LOGW(TAG, "I2C init failed; continuing without touch");
+                  return NULL;
+              }
+
+              const i2c_device_config_t dev_cfg = {
+                  .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+                  .device_address = ES3C35P_TOUCH_I2C_ADDR,
+                  .scl_speed_hz = BSP_I2C_CLK_SPEED_HZ,
+              };
+              if (i2c_master_bus_add_device(s_bsp_i2c_bus, &dev_cfg, &s_st7123_dev) != ESP_OK) {
+                  ESP_LOGW(TAG, "Failed to attach ST7123 touch at 0x%02X", ES3C35P_TOUCH_I2C_ADDR);
+                  return NULL;
+              }
+
+              lv_indev_drv_init(&s_touch_indev_drv);
+              s_touch_indev_drv.type = LV_INDEV_TYPE_POINTER;
+              s_touch_indev_drv.disp = target_disp;
+              s_touch_indev_drv.read_cb = es3c35p_st7123_touch_read_cb;
+              ESP_LOGI(TAG, "ST7123 capacitive touch ready on I2C 0x%02X", ES3C35P_TOUCH_I2C_ADDR);
+              return lv_indev_drv_register(&s_touch_indev_drv);
+          }
+
+          lv_disp_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg)
+          {
+              BSP_ERROR_CHECK_RETURN_NULL(lvgl_port_init(&cfg->lvgl_port_cfg));
+              BSP_ERROR_CHECK_RETURN_NULL(bsp_display_brightness_init());
+              BSP_NULL_CHECK(disp = bsp_display_lcd_init(cfg), NULL);
+              /* Touch init is non-fatal so display & backlight always come up cleanly */
+              disp_indev = bsp_display_indev_init(cfg, disp);
+              return disp;
+          }
+
+          lv_indev_t *bsp_display_get_input_dev(void)
+          {
+              return disp_indev;
+          }
+
+          bool bsp_display_lock(uint32_t timeout_ms)
+          {
+              return lvgl_port_lock(timeout_ms);
+          }
+
+          void bsp_display_unlock(void)
+          {
+              lvgl_port_unlock();
+          }
+          ES3C35P_BSP_C_EOF
+          python3 - <<'ES3C35P_ROT_PY'
+          from pathlib import Path
+          import re
+
+          drv = Path("main/vendor/drivers/axs15231b.c")
+          if drv.is_file():
+              src = drv.read_text(encoding="utf-8")
+              updated = re.sub(
+                  r"#define\s+LVGL_PORT_ROTATION_DEGREE\s+\(\d+\)",
+                  "#define LVGL_PORT_ROTATION_DEGREE (90)",
+                  src,
+              )
+              drv.write_text(updated, encoding="utf-8")
+              print("Configured LVGL_PORT_ROTATION_DEGREE = 90")
+          ES3C35P_ROT_PY
+
+      - name: Prepare ES3C35P sdkconfig from GhostESP Base
         run: |
           set -e
           python3 - <<'ES3C35P_MERGE_PY'
           from pathlib import Path
           import re
 
-          base_path = Path("configs/sdkconfig.default.esp32s3")
+          base_path = Path("configs/sdkconfig.JC3248W535EN")
           if not base_path.is_file():
               raise SystemExit(f"Missing GhostESP base config: {base_path}")
 
@@ -35,6 +575,7 @@ jobs:
               'CONFIG_IDF_TARGET="esp32s3"',
               'CONFIG_BUILD_CONFIG_TEMPLATE="lcdwiki-es3c35p"',
               'CONFIG_ESPTOOLPY_FLASHMODE_QIO=y',
+              'CONFIG_ESPTOOLPY_FLASHMODE="qio"',
               'CONFIG_ESPTOOLPY_FLASHFREQ_80M=y',
               '# CONFIG_ESPTOOLPY_FLASHSIZE_4MB is not set',
               'CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y',
@@ -55,8 +596,16 @@ jobs:
               'CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y',
               'CONFIG_SPIRAM_RODATA=y',
               '# CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY is not set',
-              '# CONFIG_WITH_SCREEN is not set',
-              '# CONFIG_USE_TOUCHSCREEN is not set',
+              'CONFIG_WITH_SCREEN=y',
+              'CONFIG_USE_TOUCHSCREEN=y',
+              'CONFIG_JC3248W535EN_LCD=y',
+              'CONFIG_TFT_WIDTH=480',
+              'CONFIG_TFT_HEIGHT=320',
+              '# CONFIG_LV_DISP_BACKLIGHT_OFF is not set',
+              '# CONFIG_LV_DISP_BACKLIGHT_SWITCH is not set',
+              'CONFIG_LV_DISP_BACKLIGHT_PWM=y',
+              'CONFIG_LV_BACKLIGHT_ACTIVE_LVL=y',
+              'CONFIG_LV_DISP_PIN_BCKL=41',
               'CONFIG_USING_MMC_1_BIT=y',
               'CONFIG_SD_MMC_CMD=4',
               'CONFIG_SD_MMC_CLK=5',
