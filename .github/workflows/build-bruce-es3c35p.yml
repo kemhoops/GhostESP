@@ -16,19 +16,277 @@ jobs:
     steps:
       - name: Checkout GhostESP Repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Configure ESP32-S3 Target & Custom sdkconfig
+      - name: Ensure ES3C35P Config & ST77922 QSPI Component Exist
         run: |
-          cp configs/sdkconfig.lcdwiki-es3c35p sdkconfig.defaults.esp32s3
-          idf.py set-target esp32s3
-          idf.py reconfigure
+          mkdir -p configs components/es3c35p_display
+          if [ ! -f "configs/sdkconfig.lcdwiki-es3c35p" ]; then
+            cat <<'ES3C35P_SDK_EOF' > "configs/sdkconfig.lcdwiki-es3c35p"
+          # ============================================================================
+          # GhostESP: Revival (ESP-IDF) Custom Board Config — LCDWiki ES3C35P
+          # Target: ESP32-S3-N16R8 (16MB QIO Flash, 8MB OPI PSRAM)
+          # Mode: ST77922 QSPI Display (480x320) + Capacitive Touch (0x55)
+          # ============================================================================
 
-      - name: Build GhostESP Firmware
+          CONFIG_IDF_TARGET="esp32s3"
+          CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+          CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+          # 16MB QIO Flash
+          CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+          CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+          CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+          CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+          # 8MB Octal PSRAM (Mandatory for LVGL framebuffers & Wi-Fi buffers)
+          CONFIG_SPIRAM=y
+          CONFIG_SPIRAM_MODE_OCT=y
+          CONFIG_SPIRAM_SPEED_80M=y
+          CONFIG_SPIRAM_USE_MALLOC=y
+          CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+          CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+
+          # USB Serial / JTAG Console (Type-C Port)
+          CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+          # GhostESP Core Display & UI Configuration
+          CONFIG_WITH_SCREEN=y
+          CONFIG_USE_TOUCHSCREEN=y
+          CONFIG_ES3C35P_ST77922_QSPI=y
+          CONFIG_LV_HOR_RES_MAX=480
+          CONFIG_LV_VER_RES_MAX=320
+          CONFIG_LV_COLOR_DEPTH_16=y
+          CONFIG_LV_COLOR_16_SWAP=y
+          CONFIG_LV_MEM_CUSTOM=y
+          CONFIG_LV_TICK_CUSTOM=y
+
+          # ST77922 QSPI Display Pins (SPI2_HOST)
+          CONFIG_ES3C35P_LCD_CS=10
+          CONFIG_ES3C35P_LCD_SCLK=12
+          CONFIG_ES3C35P_LCD_D0=11
+          CONFIG_ES3C35P_LCD_D1=13
+          CONFIG_ES3C35P_LCD_D2=14
+          CONFIG_ES3C35P_LCD_D3=9
+          CONFIG_ES3C35P_LCD_BL=41
+          CONFIG_ES3C35P_LCD_CLK_MHZ=40
+
+          # Integrated Capacitive Touch (I2C 0x55)
+          CONFIG_ES3C35P_I2C_SDA=38
+          CONFIG_ES3C35P_I2C_SCL=39
+          CONFIG_ES3C35P_TOUCH_INT=47
+          CONFIG_ES3C35P_TOUCH_RST=48
+          CONFIG_ES3C35P_TOUCH_ADDR=0x55
+
+          # MicroSD Storage (4bit_sdio)
+          CONFIG_USING_SD_CARD=y
+          CONFIG_SD_USE_SDMMC=y
+          CONFIG_SD_SDMMC_BUS_WIDTH=4
+          CONFIG_SD_PIN_CMD=4
+          CONFIG_SD_PIN_CLK=5
+          CONFIG_SD_PIN_D0=6
+          CONFIG_SD_PIN_D1=7
+          CONFIG_SD_PIN_D2=2
+          CONFIG_SD_PIN_D3=3
+
+          # Onboard Peripherals
+          CONFIG_USE_RGB_LED=y
+          CONFIG_RGB_LED_PIN=40
+          CONFIG_USE_BATTERY_MONITOR=y
+          CONFIG_BATTERY_ADC_PIN=8
+          ES3C35P_SDK_EOF
+          fi
+          if [ ! -f "components/es3c35p_display/st77922_qspi_driver.c" ]; then
+            cat <<'ES3C35P_DRV_EOF' > "components/es3c35p_display/st77922_qspi_driver.c"
+          /*
+           * Native ESP-IDF QSPI Display & Touch Driver for LCDWiki ES3C35P (ST77922)
+           * Uses official Espressif component: espressif/esp_lcd_st77922
+           * Enforces mandatory ST77922 4-pixel X-coordinate alignment in LVGL rounder_cb.
+           */
+
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include "esp_check.h"
+          #include "esp_log.h"
+          #include "driver/spi_master.h"
+          #include "driver/i2c_master.h"
+          #include "driver/ledc.h"
+          #include "esp_lcd_panel_io.h"
+          #include "esp_lcd_panel_ops.h"
+          #include "esp_lcd_st77922.h"
+
+          static const char *TAG = "es3c35p_st77922";
+
+          #define ES3C35P_LCD_H_RES       480
+          #define ES3C35P_LCD_V_RES       320
+          #define ES3C35P_LCD_HOST        SPI2_HOST
+          #define ES3C35P_LCD_CS          10
+          #define ES3C35P_LCD_SCLK        12
+          #define ES3C35P_LCD_D0          11
+          #define ES3C35P_LCD_D1          13
+          #define ES3C35P_LCD_D2          14
+          #define ES3C35P_LCD_D3          9
+          #define ES3C35P_LCD_BL          41
+          #define ES3C35P_QSPI_CLK_HZ     (40 * 1000 * 1000)
+
+          #define ES3C35P_I2C_SDA         38
+          #define ES3C35P_I2C_SCL         39
+          #define ES3C35P_TOUCH_ADDR      0x55
+
+          static esp_lcd_panel_handle_t s_panel_handle = NULL;
+          static i2c_master_dev_handle_t s_touch_dev = NULL;
+
+          /**
+           * CRITICAL: ST77922 QSPI controller requires x1 and (x2 + 1) to be divisible by 4.
+           * Register this helper as your LVGL disp_drv.rounder_cb to prevent draw_bitmap errors.
+           */
+          void es3c35p_lvgl_rounder_cb(int32_t *x1, int32_t *x2, int32_t *y1, int32_t *y2) {
+              (void)y1;
+              (void)y2;
+              *x1 = (*x1) & ~0x3;
+              *x2 = (*x2) | 0x3;
+              if (*x2 >= ES3C35P_LCD_H_RES) {
+                  *x2 = ES3C35P_LCD_H_RES - 1;
+              }
+          }
+
+          esp_err_t es3c35p_backlight_init(uint8_t percent) {
+              ledc_timer_config_t timer_cfg = {
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .duty_resolution = LEDC_TIMER_8_BIT,
+                  .timer_num = LEDC_TIMER_0,
+                  .freq_hz = 5000,
+                  .clk_cfg = LEDC_AUTO_CLK,
+              };
+              ESP_RETURN_ON_ERROR(ledc_timer_config(&timer_cfg), TAG, "LEDC timer init failed");
+
+              ledc_channel_config_t ch_cfg = {
+                  .gpio_num = ES3C35P_LCD_BL,
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .channel = LEDC_CHANNEL_0,
+                  .timer_sel = LEDC_TIMER_0,
+                  .duty = (uint32_t)((percent * 255U) / 100U),
+                  .hpoint = 0,
+              };
+              return ledc_channel_config(&ch_cfg);
+          }
+
+          esp_err_t es3c35p_display_init(esp_lcd_panel_handle_t *out_panel) {
+              ESP_LOGI(TAG, "Initializing ST77922 QSPI bus @ %d MHz", 40);
+
+              const spi_bus_config_t buscfg = ST77922_PANEL_BUS_QSPI_CONFIG(
+                  ES3C35P_LCD_SCLK,
+                  ES3C35P_LCD_D0,
+                  ES3C35P_LCD_D1,
+                  ES3C35P_LCD_D2,
+                  ES3C35P_LCD_D3,
+                  ES3C35P_LCD_H_RES * 80 * sizeof(uint16_t)
+              );
+              ESP_RETURN_ON_ERROR(spi_bus_initialize(ES3C35P_LCD_HOST, &buscfg, SPI_DMA_CH_AUTO), TAG, "QSPI bus init failed");
+
+              esp_lcd_panel_io_handle_t io_handle = NULL;
+              const esp_lcd_panel_io_spi_config_t io_config = ST77922_PANEL_IO_QSPI_CONFIG(
+                  ES3C35P_LCD_CS,
+                  NULL,
+                  NULL
+              );
+              ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)ES3C35P_LCD_HOST, &io_config, &io_handle), TAG, "Panel IO init failed");
+
+              const st77922_vendor_config_t vendor_config = {
+                  .flags = {
+                      .use_qspi_interface = 1,
+                  },
+              };
+
+              const esp_lcd_panel_dev_config_t panel_config = {
+                  .reset_gpio_num = -1,
+                  .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR,
+                  .bits_per_pixel = 16,
+                  .vendor_config = (void *)&vendor_config,
+              };
+
+              ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st77922(io_handle, &panel_config, &s_panel_handle), TAG, "ST77922 panel init failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel_handle), TAG, "Panel reset failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel_handle), TAG, "Panel init failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_invert_color(s_panel_handle, false), TAG, "Color invert failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_swap_xy(s_panel_handle, true), TAG, "Swap XY failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel_handle, true, false), TAG, "Mirror failed");
+              ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel_handle, true), TAG, "Display ON failed");
+
+              ESP_RETURN_ON_ERROR(es3c35p_backlight_init(85), TAG, "Backlight init failed");
+              if (out_panel) *out_panel = s_panel_handle;
+              return ESP_OK;
+          }
+
+          esp_err_t es3c35p_touch_init_i2c(void) {
+              i2c_master_bus_config_t bus_cfg = {
+                  .i2c_port = I2C_NUM_0,
+                  .sda_io_num = ES3C35P_I2C_SDA,
+                  .scl_io_num = ES3C35P_I2C_SCL,
+                  .clk_source = I2C_CLK_SRC_DEFAULT,
+                  .glitch_ignore_cnt = 7,
+                  .flags.enable_internal_pullup = true,
+              };
+              i2c_master_bus_handle_t bus_handle = NULL;
+              ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &bus_handle), TAG, "I2C bus init failed");
+
+              i2c_device_config_t dev_cfg = {
+                  .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+                  .device_address = ES3C35P_TOUCH_ADDR,
+                  .scl_speed_hz = 400000,
+              };
+              return i2c_master_bus_add_device(bus_handle, &dev_cfg, &s_touch_dev);
+          }
+          ES3C35P_DRV_EOF
+          fi
+          if [ ! -f "components/es3c35p_display/idf_component.yml" ]; then
+            cat <<'ES3C35P_COMP_EOF' > "components/es3c35p_display/idf_component.yml"
+          dependencies:
+            espressif/esp_lcd_st77922: ">=1.0.0"
+            idf: ">=5.2.0"
+          ES3C35P_COMP_EOF
+          fi
+          if [ ! -f "components/es3c35p_display/CMakeLists.txt" ]; then
+            cat <<'ES3C35P_CMAKE_EOF' > "components/es3c35p_display/CMakeLists.txt"
+          idf_component_register(
+              SRCS "st77922_qspi_driver.c"
+              INCLUDE_DIRS "."
+              REQUIRES driver esp_lcd
+          )
+          ES3C35P_CMAKE_EOF
+          fi
+
+      - name: Configure & Build GhostESP Firmware (ESP32-S3)
         run: |
+          set -e
+          if ! command -v idf.py >/dev/null 2>&1; then
+            . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          fi
+          rm -f sdkconfig
+          BASE_DEFAULTS=""
+          if [ -f sdkconfig.defaults ]; then
+            BASE_DEFAULTS="sdkconfig.defaults;"
+          fi
+          if [ -f sdkconfig.defaults.esp32s3 ]; then
+            BASE_DEFAULTS="${BASE_DEFAULTS}sdkconfig.defaults.esp32s3;"
+          fi
+          idf.py -DSDKCONFIG_DEFAULTS="${BASE_DEFAULTS}configs/sdkconfig.lcdwiki-es3c35p" set-target esp32s3
           idf.py build
 
       - name: Create Single Flashable Merged Binary (0x0)
         run: |
+          set -e
+          if ! command -v esptool.py >/dev/null 2>&1; then
+            . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          fi
+          APP_BIN=$(find build -maxdepth 1 -name "*.bin" ! -name "ota_data_initial.bin" | head -n 1)
+          if [ -z "${APP_BIN}" ] || [ ! -f "${APP_BIN}" ]; then
+            echo "ERROR: Could not locate compiled app .bin in build/"
+            ls -la build/
+            exit 1
+          fi
+          echo "Detected app binary: ${APP_BIN}"
           esptool.py --chip esp32s3 merge_bin \
             -o "ghostesp-lcdwiki-es3c35p-merged.bin" \
             --flash_mode qio \
@@ -36,8 +294,9 @@ jobs:
             --flash_size 16MB \
             0x0000 build/bootloader/bootloader.bin \
             0x8000 build/partition_table/partition-table.bin \
-            0x10000 build/Ghost_ESP_IDF.bin
-          ls -lh "ghostesp-lcdwiki-es3c35p-merged.bin"
+            0x10000 "${APP_BIN}"
+          cp "${APP_BIN}" "ghostesp-lcdwiki-es3c35p-app.bin"
+          ls -lh "ghostesp-lcdwiki-es3c35p-merged.bin" "ghostesp-lcdwiki-es3c35p-app.bin"
 
       - name: Upload Compiled .bin Artifacts
         uses: actions/upload-artifact@v4
@@ -45,4 +304,4 @@ jobs:
           name: ghostesp-lcdwiki-es3c35p-firmware
           path: |
             ghostesp-lcdwiki-es3c35p-merged.bin
-            build/Ghost_ESP_IDF.bin
+            ghostesp-lcdwiki-es3c35p-app.bin
